@@ -199,7 +199,12 @@ def route(w3, intent, tin: str, tout: str, amt: int, recipient: str, deadline: i
         pool = cands
     win = max(pool, key=rank)
     out, gas, hops, tag, b = win
-    min_out = out * (10000 - slippage_bps) // 10000
+    # Swap guard = the user's signed order min when present (never revert beyond
+    # what the user asked for). Fall back to a quote-based guard otherwise.
+    if min_order and min_order > 1:
+        min_out = min(min_order, out * (10000 - slippage_bps) // 10000)
+    else:
+        min_out = out * (10000 - slippage_bps) // 10000
 
     kind = b[0]
     if kind == "v3s":
