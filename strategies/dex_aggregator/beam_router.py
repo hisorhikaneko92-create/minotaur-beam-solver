@@ -24,6 +24,7 @@ from eth_utils import keccak
 from strategies.dex_aggregator.v3_codec import (
     encode_exact_input_single, encode_exact_input, encode_swap_path,
 )
+from strategies.dex_aggregator import aerodrome as _aero
 from common.abi_utils import encode_approve
 from minotaur_subnet.shared.types import ExecutionPlan, Interaction
 
@@ -34,6 +35,10 @@ UNIV3_QUOTER_V2 = "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a"
 UNIV3_ROUTER02  = "0x2626664c2603336E57B271c5C0b26F421741e481"
 AERO_ROUTER     = "0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43"
 AERO_FACTORY    = "0x420DD381b31aEf6683db6B902084cB0FFECe40Da"
+# Aerodrome Slipstream (concentrated liquidity, Uni V3 fork using int24 tickSpacing)
+SLIP_QUOTER     = "0x254cf9e1e6e233aa1ac962cb9b05b2cfeaae15b0"
+SLIP_ROUTER     = _aero.AERODROME_SLIPSTREAM_ROUTER.get(8453, "")
+SLIP_TICK_SPACINGS = _aero.AERODROME_TICK_SPACINGS  # (1, 50, 100, 200, 2000)
 
 FEE_TIERS = [100, 500, 3000, 10000]
 HOP_FEES = [500, 3000]  # liquid tiers for 2-hop legs (keeps quote count tractable)
@@ -45,6 +50,7 @@ INTERMEDIARIES = [
 ]
 
 _QUOTER_SINGLE_SEL = keccak(b"quoteExactInputSingle((address,address,uint256,uint24,uint160))")[:4]
+_SLIP_QUOTER_SEL   = keccak(b"quoteExactInputSingle((address,address,uint256,int24,uint160))")[:4]
 _QUOTER_PATH_SEL   = keccak(b"quoteExactInput(bytes,uint256)")[:4]
 _AERO_GETAMTS_SEL  = keccak(b"getAmountsOut(uint256,(address,address,bool,address)[])")[:4]
 _AERO_SWAP_SEL     = keccak(b"swapExactTokensForTokens(uint256,uint256,(address,address,bool,address)[],address,uint256)")[:4]
@@ -103,6 +109,20 @@ def _q_aero(w3, tin: str, tout: str, amt: int, stable: bool) -> int | None:
         return None
 
 
+def _q_slipstream(w3, tin: str, tout: str, amt: int, ts: int) -> tuple[int, int] | None:
+    """Aerodrome Slipstream QuoterV2 (int24 tickSpacing). Returns (out, gas)."""
+    data = _SLIP_QUOTER_SEL + abi_encode(
+        ["(address,address,uint256,int24,uint160)"],
+        [(_cs(w3, tin), _cs(w3, tout), amt, ts, 0)],
+    )
+    raw = _eth_call(w3, SLIP_QUOTER, data)
+    if not raw or len(raw) < 32:
+        return None
+    out = int.from_bytes(raw[:32], "big")
+    gas = int.from_bytes(raw[96:128], "big") if len(raw) >= 128 else 200_000
+    return out, gas
+
+
 def _build_univ3_single(w3, tin, tout, amt, fee, min_out, recipient, deadline, chain_id):
     return [
         Interaction(target=tin, value="0", call_data=encode_approve(UNIV3_ROUTER02, amt), chain_id=chain_id),
@@ -131,6 +151,15 @@ def _build_aero(w3, tin, tout, amt, stable, min_out, recipient, deadline, chain_
     return [
         Interaction(target=tin, value="0", call_data=encode_approve(AERO_ROUTER, amt), chain_id=chain_id),
         Interaction(target=AERO_ROUTER, value="0", call_data="0x" + data.hex(), chain_id=chain_id),
+    ]
+
+
+def _build_slip(w3, tin, tout, amt, ts, min_out, recipient, deadline, chain_id):
+    return [
+        Interaction(target=tin, value="0", call_data=encode_approve(SLIP_ROUTER, amt), chain_id=chain_id),
+        Interaction(target=SLIP_ROUTER, value="0",
+                    call_data=_aero.encode_exact_input_single(tin, tout, ts, recipient, deadline, amt, min_out, 0),
+                    chain_id=chain_id),
     ]
 
 
@@ -173,6 +202,13 @@ def route(w3, intent, tin: str, tout: str, amt: int, recipient: str, deadline: i
         if out and out > 0:
             cands.append((out, _GAS_AERO_EST, 1, f"aero_{'s' if stable else 'v'}", ("aero", stable)))
 
+    # Aerodrome Slipstream direct, all tick spacings (exact via Slipstream QuoterV2)
+    if SLIP_ROUTER:
+        for ts in SLIP_TICK_SPACINGS:
+            r = _q_slipstream(w3, tin, tout, amt, ts)
+            if r and r[0] > 0:
+                cands.append((r[0], r[1], 1, f"slip_{ts}", ("slip", ts)))
+
     if not cands:
         return None
 
@@ -213,6 +249,8 @@ def route(w3, intent, tin: str, tout: str, amt: int, recipient: str, deadline: i
         ix = _build_univ3_path(w3, b[1], b[2], amt, min_out, recipient, deadline, chain_id)
     elif kind == "aero":
         ix = _build_aero(w3, tin, tout, amt, b[1], min_out, recipient, deadline, chain_id)
+    elif kind == "slip":
+        ix = _build_slip(w3, tin, tout, amt, b[1], min_out, recipient, deadline, chain_id)
     else:
         return None
     return ix, tag, out
