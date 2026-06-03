@@ -189,7 +189,15 @@ def route(w3, intent, tin: str, tout: str, amt: int, recipient: str, deadline: i
         os_ = 1.0 if os_ > 1.0 else (0.0 if os_ < 0.0 else os_)
         return 0.7 * os_ - 0.15 * (c[1] / 1_000_000.0)
 
-    win = max(cands, key=rank)
+    # HARD CONSTRAINT: output below the order min scores 0 (invalid, per the JS
+    # scorer's ratio<1 rule). Never trade a cheaper-gas route for one that drops
+    # below the min. Only if NO route clears the min do we keep all (best-effort).
+    if min_order and min_order > 1:
+        valid = [c for c in cands if c[0] >= min_order]
+        pool = valid if valid else cands
+    else:
+        pool = cands
+    win = max(pool, key=rank)
     out, gas, hops, tag, b = win
     min_out = out * (10000 - slippage_bps) // 10000
 
